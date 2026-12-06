@@ -1,0 +1,22 @@
+[package]
+name = "fit_rust"
+version = "0.2.0"
+edition = "2021"
+
+[[bin]]
+name = "fit_sysmon"
+path = "src/bin/fit_sysmon.rs"
+
+[[bin]]
+name = "fit_nvme"
+path = "src/bin/fit_nvme.rs"
+
+[[bin]]
+name = "fit_grep"
+path = "src/bin/fit_grep.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

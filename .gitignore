@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+
+# Build & binaries
+/bin/
+/build/
+native/rust/target/
+*.exe
+*.dll
+*.so
+*.dylib
+*.obj
+*.lib
+*.pdb
+*.ilk
+
+# Local models, logs & generated plans
+/models/
+/logs/
+*.gguf
+*.bin
+*.fitplan.json
+*.fitidx.json
+*.fit_tensor_rules.txt
+*.log

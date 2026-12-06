@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fitllm"
+version = "0.2.0"
+description = "Run large GGUF and MoE models on tight RAM/VRAM with tensor splitting, 4KB Rust repacking, and a CLI agent"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+fitllm = "fitllm.cli:main"
+fitagent = "fitagent.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["fitllm*", "fitagent*"]
