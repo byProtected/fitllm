@@ -25,6 +25,9 @@ def _cmd_probe(args: argparse.Namespace) -> int:
     print(f"Tier        : {hw.tier.value}")
     print(f"CPU         : {hw.cpu.name} ({hw.cpu.physical_cores}C/{hw.cpu.logical_cores}T)")
     print(f"CPU ISA     : {', '.join(hw.cpu.isa_flags) or 'baseline'}")
+    if hw.cpu.mem_bandwidth_gbs > 0:
+        mask_info = f", mask={hw.cpu.decode_cpu_mask}/{hw.cpu.batch_cpu_mask}" if hw.cpu.decode_cpu_mask else ""
+        print(f"Memory BW   : {hw.cpu.mem_bandwidth_gbs} GB/s (opt decode threads={hw.cpu.optimal_decode_threads}{mask_info})")
     print(f"RAM         : {hw.ram_total_gb} GB total / {hw.ram_available_gb} GB free")
     for idx, g in enumerate(hw.gpus):
         uma_tag = " [UMA]" if g.uma else ""
@@ -63,6 +66,8 @@ def _cmd_prepare(args: argparse.Namespace) -> int:
         apply_requant=args.requant,
         target_budget_gb=args.budget_gb,
         prefer_turboquant=args.turboquant,
+        imatrix_path=args.imatrix or None,
+        allow_extreme_quant=args.extreme,
     )
     print(json.dumps(plan, indent=2, ensure_ascii=False))
     return 0
@@ -102,7 +107,7 @@ def _cmd_runtime_sync(args: argparse.Namespace) -> int:
 
 
 def _cmd_setup(args: argparse.Namespace) -> int:
-    for k, v in setup_all(include_all_runtimes=args.all).items():
+    for k, v in setup_all(include_all_runtimes=args.all, include_ik_llama=args.ik_llama).items():
         print(f"{k}: {v}")
     return 0
 
@@ -161,6 +166,8 @@ def main(argv: list[str] | None = None) -> int:
     p_prep.add_argument("--requant", action="store_true", help="Run llama-quantize with per-tensor rules")
     p_prep.add_argument("--budget-gb", type=float, default=0.0, help="Target budget in GB (0 = auto)")
     p_prep.add_argument("--turboquant", action="store_true", help="Prefer TurboQuant KV engine")
+    p_prep.add_argument("--imatrix", default="", help="Optional importance matrix (.imatrix / .dat) for requantization")
+    p_prep.add_argument("--extreme", action="store_true", help="Allow <2-bit IQ1 quant tiers when budget is ultra-tight")
     p_prep.set_defaults(func=_cmd_prepare)
 
     p_run = sub.add_parser("run", help="Launch OpenAI-compatible server for a GGUF model")
@@ -187,8 +194,9 @@ def main(argv: list[str] | None = None) -> int:
     p_rts.add_argument("--all", action="store_true", help="Download all platform backends")
     p_rts.set_defaults(func=_cmd_runtime_sync)
 
-    p_set = sub.add_parser("setup", help="Build Rust tools into bin/ and download llama.cpp binaries")
+    p_set = sub.add_parser("setup", help="Build C++/Rust tools into bin/ and download runtime binaries")
     p_set.add_argument("--all", action="store_true", help="Download all runtime backends")
+    p_set.add_argument("--ik-llama", action="store_true", help="Clone and build ik_llama.cpp into bin/ik_llama")
     p_set.set_defaults(func=_cmd_setup)
 
     p_rep = sub.add_parser("repack", help="Reorder GGUF into 4KB-aligned hot-first layout via fit_nvme")

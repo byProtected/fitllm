@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 from fitllm.hardware import probe_hardware
-from fitllm.runner import build_server_command, find_binaries, prepare_model
+from fitllm.runner import build_server_command, find_binaries, load_or_prepare_plan, start_prefetch_worker
 from fitllm.sysmon import spawn_monitor_window
 
 from .client import LlmClient
@@ -70,15 +70,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.gguf:
             port = _free_port()
             gguf_p = Path(args.gguf)
-            plan_file = gguf_p.with_suffix(".fitplan.json")
-            if plan_file.exists():
-                plan = json.loads(plan_file.read_text(encoding="utf-8"))
-                if plan.get("kv_cache", {}).get("ctx") != args.ctx:
-                    plan = prepare_model(gguf_p, target_ctx=args.ctx, prefer_turboquant=args.turboquant)
-            else:
-                plan = prepare_model(gguf_p, target_ctx=args.ctx, prefer_turboquant=args.turboquant)
-            hw = probe_hardware(str(gguf_p.parent))
-            cmd, env = build_server_command(plan, port=port, hw=hw, reasoning_budget=eff_budget)
+            plan = load_or_prepare_plan(gguf_p, target_ctx=args.ctx, prefer_turboquant=args.turboquant)
+            cmd, env = build_server_command(plan, port=port, reasoning_budget=eff_budget)
             bins = find_binaries()
             log_dir = Path(__file__).resolve().parent.parent / "logs"
             log_dir.mkdir(parents=True, exist_ok=True)
@@ -86,14 +79,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[fitagent] launching {plan['model_name']} via {plan['engine_kind']} on :{port} (~{plan['total_gb']} GB)...")
             server_proc = subprocess.Popen(cmd, env=env, stdout=srv_log_f, stderr=subprocess.STDOUT)
             watched_pids = [server_proc.pid]
-            if plan.get("nvme_spill_gb", 0.0) > 0 and bins["prefetch"]["exe"]:
-                idx_path = plan.get("index_path", "")
-                pf_args = ["--index", idx_path] if idx_path and Path(idx_path).exists() else list(plan["shards"])
-                prefetch_proc = subprocess.Popen(
-                    [str(bins["prefetch"]["exe"]), "--threads", "4", "--interval-ms", "750", "--parent-pid", str(server_proc.pid), *pf_args],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
+            prefetch_proc = start_prefetch_worker(plan, server_proc.pid, bins=bins)
+            if prefetch_proc is not None and plan.get("nvme_spill_gb", 0.0) > 0:
                 watched_pids.append(prefetch_proc.pid)
             if not args.no_monitor:
                 spawn_monitor_window(watched_pids, plan["model_name"], port=port)
@@ -145,7 +132,11 @@ def main(argv: list[str] | None = None) -> int:
             prefetch_proc.terminate()
         if server_proc and server_proc.poll() is None:
             server_proc.terminate()
-            server_proc.wait(timeout=10)
+            try:
+                server_proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server_proc.kill()
+                server_proc.wait(timeout=5)
         if srv_log_f is not None:
             srv_log_f.close()
 

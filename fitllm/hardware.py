@@ -6,6 +6,7 @@ import ctypes
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 from dataclasses import asdict, dataclass, field
@@ -38,6 +39,10 @@ class CpuInfo:
     physical_cores: int
     logical_cores: int
     isa_flags: List[str] = field(default_factory=list)
+    mem_bandwidth_gbs: float = 0.0
+    optimal_decode_threads: int = 0
+    decode_cpu_mask: str = ""
+    batch_cpu_mask: str = ""
 
 
 @dataclass
@@ -137,7 +142,7 @@ def _infer_isa_windows(cpu_name: str) -> List[str]:
         if "avx2" not in flags:
             flags.append("avx2")
         flags.append("avx_vnni")
-    if "ryzen" in lower and any(gen in lower for gen in ("7000", "8000", "9000", "ai ")):
+    if "ryzen" in lower and (re.search(r"\b[789]\d{3}", lower) or "ai " in lower):
         if "avx2" not in flags:
             flags.append("avx2")
         if "avx512f" not in flags:
@@ -155,6 +160,10 @@ def _probe_cpu() -> CpuInfo:
     physical = max(1, logical // 2)
     name = platform.processor() or arch
     isa: List[str] = []
+    mem_bw_gbs = 0.0
+    opt_decode_threads = 0
+    decode_mask = ""
+    batch_mask = ""
 
     if sys_name == "Windows":
         out = _run_powershell(
@@ -171,18 +180,53 @@ def _probe_cpu() -> CpuInfo:
             except Exception:
                 pass
         isa = _infer_isa_windows(name)
+    elif sys_name == "Darwin":
+        try:
+            name = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=3).stdout.strip() or name
+            phys_s = subprocess.run(["sysctl", "-n", "hw.physicalcpu"], capture_output=True, text=True, timeout=3).stdout.strip()
+            if phys_s.isdigit():
+                physical = int(phys_s)
+        except Exception:
+            pass
+        if "arm" in arch or "aarch64" in arch:
+            isa.append("asimd")
     else:
         try:
             cpuinfo = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+            cores_seen = set()
+            cur_phys = "0"
             for line in cpuinfo.splitlines():
                 if line.lower().startswith("model name") and ":" in line:
                     name = line.split(":", 1)[1].strip()
-                if line.lower().startswith("flags") and ":" in line:
+                elif line.lower().startswith("physical id") and ":" in line:
+                    cur_phys = line.split(":", 1)[1].strip()
+                elif line.lower().startswith("core id") and ":" in line:
+                    cores_seen.add((cur_phys, line.split(":", 1)[1].strip()))
+                elif line.lower().startswith("flags") and ":" in line and not isa:
                     raw_flags = set(line.split(":", 1)[1].split())
                     for key in ("avx2", "avx_vnni", "avx512f", "avx512_vnni", "amx_bf16", "amx_int8", "asimd"):
                         if key in raw_flags:
                             isa.append("amx" if key.startswith("amx") else key)
-                    break
+            if cores_seen:
+                physical = len(cores_seen)
+        except Exception:
+            pass
+
+    probe_name = "fit_probe.exe" if sys_name == "Windows" else "fit_probe"
+    probe_bin = Path(__file__).resolve().parent.parent / "bin" / probe_name
+    if probe_bin.exists():
+        try:
+            pout = subprocess.run([str(probe_bin)], capture_output=True, text=True, timeout=4).stdout.strip()
+            if pout:
+                pdata = json.loads(pout)
+                physical = int(pdata.get("physical_cores") or physical)
+                logical = int(pdata.get("logical_cores") or logical)
+                if pdata.get("isa"):
+                    isa = list(set(isa) | set(pdata["isa"]))
+                mem_bw_gbs = float(pdata.get("mem_bw_gbs") or 0.0)
+                opt_decode_threads = int(pdata.get("optimal_decode_threads") or 0)
+                decode_mask = str(pdata.get("decode_cpu_mask") or "")
+                batch_mask = str(pdata.get("batch_cpu_mask") or "")
         except Exception:
             pass
 
@@ -192,6 +236,10 @@ def _probe_cpu() -> CpuInfo:
         physical_cores=physical,
         logical_cores=logical,
         isa_flags=sorted(set(isa)),
+        mem_bandwidth_gbs=mem_bw_gbs,
+        optimal_decode_threads=opt_decode_threads,
+        decode_cpu_mask=decode_mask,
+        batch_cpu_mask=batch_mask,
     )
 
 
@@ -295,6 +343,10 @@ def _probe_gpus_windows(ram_total_gb: float) -> tuple[List[GpuDevice], bool, str
                 vram_mb = raw_ram // (1024 * 1024)
                 if lname in reg_vram:
                     vram_mb = max(vram_mb, reg_vram[lname])
+                else:
+                    for k, mb in reg_vram.items():
+                        if k in lname or lname in k:
+                            vram_mb = max(vram_mb, mb)
                 for k, mb in nv_vram.items():
                     if k in lname or lname in k:
                         vram_mb = max(vram_mb, mb)
@@ -308,9 +360,14 @@ def _probe_gpus_windows(ram_total_gb: float) -> tuple[List[GpuDevice], bool, str
                     vendor = "amd"
 
                 vk_type = vulkan_devices.get(lname, "")
+                if not vk_type and vulkan_devices:
+                    for k, vt in vulkan_devices.items():
+                        if k in lname or lname in k:
+                            vk_type = vt
+                            break
                 is_igpu = (
                     "INTEGRATED_GPU" in vk_type
-                    or (vendor == "intel" and "arc(tm) graphics" in lname and "a7" not in lname and "b5" not in lname)
+                    or (vendor == "intel" and "arc(tm) graphics" in lname and not any(t in lname for t in ("a3", "a5", "a7", "b5")))
                     or ("uhd" in lname)
                     or ("iris" in lname)
                     or ("radeon(tm) graphics" in lname)
@@ -320,7 +377,7 @@ def _probe_gpus_windows(ram_total_gb: float) -> tuple[List[GpuDevice], bool, str
                     continue
 
                 backends: List[str] = []
-                if lname in vulkan_devices or shutil.which("vulkaninfo"):
+                if vk_type or (not vulkan_devices and shutil.which("vulkaninfo")):
                     backends.append("vulkan")
                 if vendor == "nvidia":
                     backends.append("cuda")
@@ -357,11 +414,16 @@ def _probe_gpus_windows(ram_total_gb: float) -> tuple[List[GpuDevice], bool, str
 
 
 def _probe_storage(target_path: str) -> StorageInfo:
-    usage = shutil.disk_usage(target_path)
+    resolved = Path(target_path).resolve()
+    probe_dir = resolved if resolved.is_dir() else resolved.parent
+    if not probe_dir.exists():
+        probe_dir = Path(".").resolve()
+    usage = shutil.disk_usage(probe_dir)
     free_gb = round(usage.free / (1024 ** 3), 2)
     bus = "Unknown"
-    if platform.system() == "Windows":
-        drive_letter = Path(target_path).resolve().drive.rstrip(":")
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        drive_letter = probe_dir.drive.rstrip(":")
         out = _run_powershell(
             f"$p = Get-Partition -DriveLetter '{drive_letter}' -ErrorAction SilentlyContinue; "
             "$d = Get-PhysicalDisk | Where-Object { $_.DeviceId -eq $p.DiskNumber } | Select-Object -First 1 MediaType,BusType; "
@@ -374,7 +436,42 @@ def _probe_storage(target_path: str) -> StorageInfo:
                 bus = "SSD"
             elif "HDD" in out:
                 bus = "HDD"
-    return StorageInfo(path=str(Path(target_path).resolve()), free_gb=free_gb, bus_type=bus)
+    elif sys_name == "Linux":
+        try:
+            best_mp = ""
+            best_dev = ""
+            probe_s = str(probe_dir)
+            for line in Path("/proc/mounts").read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].startswith("/dev/"):
+                    mp = parts[1]
+                    if probe_s == mp or probe_s.startswith(mp.rstrip("/") + "/") or mp == "/":
+                        if len(mp) > len(best_mp):
+                            best_mp = mp
+                            best_dev = os.path.realpath(parts[0])
+            bname = Path(best_dev).name
+            if bname.startswith("nvme"):
+                bus = "NVMe"
+            elif bname:
+                base_blk = re.sub(r"p?\d+$", "", bname)
+                rot_path = Path(f"/sys/block/{base_blk}/queue/rotational")
+                if rot_path.exists():
+                    bus = "HDD" if rot_path.read_text().strip() == "1" else "SSD"
+        except Exception:
+            pass
+    elif sys_name == "Darwin":
+        try:
+            out = subprocess.run(["diskutil", "info", str(probe_dir)], capture_output=True, text=True, timeout=4).stdout
+            low = out.lower()
+            if "nvme" in low or "apple fabric" in low:
+                bus = "NVMe"
+            elif "solid state" in low:
+                bus = "SSD"
+            elif "rotational" in low:
+                bus = "HDD"
+        except Exception:
+            pass
+    return StorageInfo(path=str(resolved), free_gb=free_gb, bus_type=bus)
 
 
 def _probe_toolchains() -> dict[str, Optional[str]]:

@@ -11,8 +11,8 @@ from unittest import mock
 
 from fitllm.gguf import build_quant_plan, export_nvme_index, inspect_gguf
 from fitllm.hardware import CpuInfo, GpuDevice, HardwareProfile, HardwareTier, StorageInfo
-from fitllm.placement import plan_gguf_runtime
-from fitllm.runner import build_server_command, find_binaries
+from fitllm.placement import estimate_kv_bytes, plan_gguf_runtime
+from fitllm.runner import build_server_command, find_binaries, load_or_prepare_plan
 from fitllm.runtime import _asset_urls, required_backends
 
 
@@ -271,6 +271,133 @@ class LlmTests(unittest.TestCase):
         r_mon = subprocess.run([str(sysmon_exe), "--once", "--interval-ms", "100"], capture_output=True, text=True, timeout=10)
         self.assertEqual(r_mon.returncode, 0, r_mon.stderr)
         self.assertIn("TOTAL PC LOAD", r_mon.stdout)
+
+        with tempfile.TemporaryDirectory() as gd:
+            sample = Path(gd) / "hello.py"
+            sample.write_text("alpha_token = 1\nBETA_TOKEN = 2\n", encoding="utf-8")
+            r_grep = subprocess.run([str(grep_exe), "beta_token", gd, "10"], capture_output=True, text=True, timeout=10)
+            self.assertEqual(r_grep.returncode, 0, r_grep.stderr)
+            self.assertIn("BETA_TOKEN", r_grep.stdout)
+
+    def test_kv_head_dim_and_plan_cache_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gguf = Path(td) / "test-moe.gguf"
+            _write_synthetic_moe_gguf(gguf, n_layers=8, exp_count=64)
+            s = inspect_gguf(gguf)
+            kv_128 = estimate_kv_bytes(s, 8192, "q8_0", "q8_0")
+            s.key_length = 256
+            s.value_length = 256
+            kv_256 = estimate_kv_bytes(s, 8192, "q8_0", "q8_0")
+            self.assertGreater(kv_256, kv_128)
+
+            fake_bins = {
+                "llama_cuda": {"server": None, "quantize": None},
+                "llama_rocm": {"server": None, "quantize": None},
+                "llama_vulkan": {"server": Path("llama-server.exe"), "quantize": None, "cli": None, "bench": None},
+                "llama_cpu": {"server": None, "quantize": None},
+                "turboquant": {"server": Path("tq-server.exe"), "quantize": None},
+                "ik_llama": {"server": None, "quantize": None, "bench": None, "cli": None},
+                "prefetch": {"exe": None},
+                "rust": {"nvme": None, "sysmon": None, "grep": None},
+            }
+            hw_uma = _make_hw(HardwareTier.IGPU_UMA, ram_gb=24.0)
+            with (
+                mock.patch("fitllm.runner.probe_hardware", return_value=hw_uma),
+                mock.patch("fitllm.runner.find_binaries", return_value=fake_bins),
+            ):
+                p1 = load_or_prepare_plan(gguf, target_ctx=4096, prefer_turboquant=False)
+                self.assertEqual(p1["engine_kind"], "llama_vulkan")
+                p2 = load_or_prepare_plan(gguf, target_ctx=4096, prefer_turboquant=True)
+                self.assertEqual(p2["engine_kind"], "turboquant")
+
+    def test_sensitivity_quant_and_moe_cpu_fallback_and_engines(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gguf = Path(td) / "test-moe.gguf"
+            _write_synthetic_moe_gguf(gguf, n_layers=8, exp_count=64)
+            s = inspect_gguf(gguf)
+            qp = build_quant_plan(s, target_budget_gb=0.35)
+            self.assertTrue(any("ffn_down_exps=" in r for r in qp.tensor_rules))
+            qp_ik = build_quant_plan(s, target_budget_gb=0.35, for_ik_llama=True)
+            self.assertTrue("KT" in qp_ik.base_quant or "KS" in qp_ik.base_quant)
+
+            s_mla = inspect_gguf(gguf)
+            s_mla.kv_lora_rank = 512
+            self.assertLess(estimate_kv_bytes(s_mla, 32768, "q8_0", "q8_0"), estimate_kv_bytes(s, 32768, "q8_0", "q8_0"))
+
+            hw_small_gpu = _make_hw(HardwareTier.DGPU_LOW_VRAM, vram_mb=2048, ram_gb=32.0)
+            s_heavy_crit = inspect_gguf(gguf)
+            s_heavy_crit.critical_bytes = 3 * (1024 ** 3)
+            pl_attn = plan_gguf_runtime(hw_small_gpu, s_heavy_crit, target_ctx=8192)
+            self.assertTrue(any("ffn_.*_exps" in r for r in pl_attn.override_tensors))
+
+            hw_cpu = _make_hw(HardwareTier.CPU_RAM_ONLY, ram_gb=32.0)
+            pl_ik_cpu = plan_gguf_runtime(hw_cpu, s, target_ctx=8192, has_ik_llama_bin=True)
+            self.assertEqual(pl_ik_cpu.engine_kind, "ik_llama")
+            self.assertTrue(pl_ik_cpu.runtime_repack)
+            self.assertGreater(pl_ik_cpu.poll_level, 0)
+
+            bins = find_binaries()
+            nvme_exe = bins["rust"]["nvme"]
+            if nvme_exe:
+                r_insp = subprocess.run([str(nvme_exe), "inspect", str(gguf)], capture_output=True, text=True, timeout=10)
+                self.assertEqual(r_insp.returncode, 0, r_insp.stderr)
+                self.assertIn("layers=8", r_insp.stdout)
+            probe_exe = bins["cpp"]["probe"]
+            if probe_exe:
+                r_pr = subprocess.run([str(probe_exe)], capture_output=True, text=True, timeout=10)
+                self.assertEqual(r_pr.returncode, 0, r_pr.stderr)
+                self.assertIn("mem_bw_gbs", r_pr.stdout)
+                self.assertIn("decode_cpu_mask", r_pr.stdout)
+
+            qp_safe = build_quant_plan(s, target_budget_gb=0.1, allow_extreme_quant=False)
+            self.assertFalse(any("iq1_" in r for r in qp_safe.tensor_rules))
+            qp_ext = build_quant_plan(s, target_budget_gb=0.1, allow_extreme_quant=True)
+            self.assertTrue(any("iq1_" in r for r in qp_ext.tensor_rules))
+
+            hw_cpu_mask = _make_hw(HardwareTier.CPU_RAM_ONLY, ram_gb=32.0)
+            hw_cpu_mask.cpu.decode_cpu_mask = "0x55"
+            hw_cpu_mask.cpu.batch_cpu_mask = "0x555"
+            pl_cpu = plan_gguf_runtime(hw_cpu_mask, s, target_ctx=4096)
+            self.assertEqual(pl_cpu.poll_level, 100)
+            self.assertEqual(pl_cpu.decode_cpu_mask, "0x55")
+            fake_bins = {
+                "llama_cuda": {"server": None, "quantize": None},
+                "llama_rocm": {"server": None, "quantize": None},
+                "llama_vulkan": {"server": Path("llama-server.exe"), "quantize": None, "cli": None, "bench": None},
+                "llama_cpu": {"server": None, "quantize": None},
+                "turboquant": {"server": None, "quantize": None},
+                "ik_llama": {"server": None, "quantize": None, "bench": None, "cli": None},
+                "prefetch": {"exe": None},
+                "rust": {"nvme": None, "sysmon": None, "grep": None},
+                "cpp": {"probe": None},
+            }
+            plan_cpu_stub = {
+                "model_path": str(gguf),
+                "shards": [str(gguf)],
+                "engine_kind": pl_cpu.engine_kind,
+                "device_flags": pl_cpu.device_flags,
+                "override_tensors": pl_cpu.override_tensors,
+                "moe_cache_mib": 0,
+                "kv_cache": {"k": pl_cpu.kv_config.cache_type_k, "v": pl_cpu.kv_config.cache_type_v, "ctx": 4096},
+                "speculative_flags": pl_cpu.speculative_flags,
+                "decode_threads": pl_cpu.decode_threads,
+                "batch_threads": pl_cpu.batch_threads,
+                "poll_level": pl_cpu.poll_level,
+                "poll_batch": pl_cpu.poll_batch,
+                "prio_level": pl_cpu.prio_level,
+                "decode_cpu_mask": pl_cpu.decode_cpu_mask,
+                "batch_cpu_mask": pl_cpu.batch_cpu_mask,
+                "batch_size": pl_cpu.batch_size,
+                "ubatch_size": pl_cpu.ubatch_size,
+                "nvme_spill_gb": 0.0,
+                "env_vars": {},
+            }
+            with mock.patch("fitllm.runner.find_binaries", return_value=fake_bins):
+                cmd_cpu, _ = build_server_command(plan_cpu_stub, port=9999)
+            self.assertIn("-C", cmd_cpu)
+            self.assertIn("0x55", cmd_cpu)
+            self.assertIn("--poll", cmd_cpu)
+            self.assertIn("100", cmd_cpu)
 
     def test_cross_platform_runtime_asset_resolution(self) -> None:
         win_urls = _asset_urls("Windows", "amd64")

@@ -170,6 +170,22 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "run_shell",
+            "description": "Execute a POSIX shell command (sh -c on Linux/macOS or PowerShell fallback).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "cwd": {"type": "string", "default": "."},
+                    "timeout": {"type": "integer", "default": 120},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "web_search",
             "description": "Search the web and return top URLs and snippets.",
             "parameters": {
@@ -292,18 +308,18 @@ class ToolExecutor:
         p = self._resolve(path)
         grep_bin = "fit_grep.exe" if os.name == "nt" else "fit_grep"
         rust_grep = Path(__file__).resolve().parent.parent / "bin" / grep_bin
-        if rust_grep.exists() and not any(ch in pattern for ch in (".*", "\\", "[", "(", "|", "^", "$")):
+        if rust_grep.exists() and not any(ch in pattern for ch in (".*", "\\", "[", "(", "|", "^", "$", "+", "?", "{")):
             try:
-                out = subprocess.run(
+                proc = subprocess.run(
                     [str(rust_grep), pattern, str(p), str(int(max_hits))],
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
                     timeout=15,
-                ).stdout.strip()
-                if out:
-                    return out
+                )
+                if proc.returncode == 0:
+                    return proc.stdout.strip() or "(no matches)"
             except Exception:
                 pass
         rx = re.compile(pattern, re.IGNORECASE)
@@ -348,6 +364,12 @@ class ToolExecutor:
     def _tool_run_cmd(self, command: str, cwd: str = ".", timeout: int = 120) -> str:
         check_shell_command(command, confirm_network_cb=self.confirm_network_cb)
         return self._run_shell(["cmd", "/c", command], cwd=cwd, timeout=timeout)
+
+    def _tool_run_shell(self, command: str, cwd: str = ".", timeout: int = 120) -> str:
+        check_shell_command(command, confirm_network_cb=self.confirm_network_cb)
+        if os.name == "nt":
+            return self._run_shell(["powershell", "-NoProfile", "-Command", command], cwd=cwd, timeout=timeout)
+        return self._run_shell(["/bin/sh", "-c", command], cwd=cwd, timeout=timeout)
 
     def _tool_web_search(self, query: str, max_results: int = 6) -> str:
         q = urllib.parse.quote_plus(query)

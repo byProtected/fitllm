@@ -88,8 +88,11 @@ fn read_u64(r: &mut impl Read) -> io::Result<u64> {
 }
 
 fn read_str(r: &mut impl Read) -> io::Result<String> {
-    let n = read_u64(r)? as usize;
-    let mut buf = vec![0u8; n];
+    let n = read_u64(r)?;
+    if n > 64 * 1024 * 1024 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "gguf string exceeds 64MB"));
+    }
+    let mut buf = vec![0u8; n as usize];
     r.read_exact(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
@@ -163,20 +166,28 @@ pub fn classify_tensor(name: &str) -> (Option<usize>, &'static str) {
 
 pub fn discover_shards(first: &Path) -> Vec<PathBuf> {
     let fname = first.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    if let Some(pos) = fname.rfind("-00001-of-") {
-        let prefix = &fname[..pos];
-        let total_part = fname[pos + 10..].trim_end_matches(".gguf");
-        if let Ok(total) = total_part.parse::<usize>() {
-            if let Some(dir) = first.parent() {
-                let mut out = Vec::new();
-                for i in 1..=total {
-                    let cand = dir.join(format!("{}-{:05}-of-{:05}.gguf", prefix, i, total));
-                    if cand.exists() {
-                        out.push(cand);
+    if fname.to_ascii_lowercase().ends_with(".gguf") {
+        let stem = &fname[..fname.len() - 5];
+        if let Some(of_pos) = stem.rfind("-of-") {
+            let total_part = &stem[of_pos + 4..];
+            if total_part.len() == 5 && of_pos >= 6 && stem.as_bytes()[of_pos - 6] == b'-' {
+                let idx_part = &stem[of_pos - 5..of_pos];
+                if idx_part.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(total) = total_part.parse::<usize>() {
+                        let prefix = &stem[..of_pos - 6];
+                        if let Some(dir) = first.parent() {
+                            let mut out = Vec::new();
+                            for i in 1..=total {
+                                let cand = dir.join(format!("{}-{:05}-of-{:05}.gguf", prefix, i, total));
+                                if cand.exists() {
+                                    out.push(cand);
+                                }
+                            }
+                            if !out.is_empty() {
+                                return out;
+                            }
+                        }
                     }
-                }
-                if !out.is_empty() {
-                    return out;
                 }
             }
         }
@@ -301,42 +312,93 @@ pub fn parse_gguf(path: &Path) -> io::Result<GgufModel> {
     })
 }
 
+#[derive(Clone, Debug)]
+pub struct HotRange {
+    pub shard: usize,
+    pub offset: u64,
+    pub length: u64,
+    pub tier: u8,
+}
+
 pub fn export_nvme_index(model: &GgufModel, out_path: &Path) -> io::Result<()> {
-    let mut hot: Vec<&TensorMeta> = model
+    let n_layers = model.block_count.max(1);
+    let edge_lo = (n_layers as f64 * 0.20) as usize;
+    let edge_hi = (n_layers as f64 * 0.85) as usize;
+
+    let mut hot: Vec<(u8, &TensorMeta)> = model
         .tensors
         .iter()
-        .filter(|t| t.role == "critical" || t.role == "shared_exp")
         .filter(|t| t.size_bytes > 0)
+        .filter_map(|t| match t.role.as_str() {
+            "critical" | "shared_exp" => Some((0u8, t)),
+            "routed_exp" => {
+                let l = t.layer_idx.unwrap_or(0);
+                if l < edge_lo || l >= edge_hi {
+                    Some((1u8, t))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
         .collect();
-    hot.sort_by_key(|t| (t.shard_idx, t.file_offset));
+    hot.sort_by_key(|(tier, t)| (*tier, t.shard_idx, t.file_offset));
 
-    let mut ranges: Vec<(usize, u64, u64)> = Vec::new();
-    for t in hot {
+    let mut ranges: Vec<HotRange> = Vec::new();
+    for (tier, t) in hot {
         if let Some(last) = ranges.last_mut() {
-            if last.0 == t.shard_idx && t.file_offset <= last.1 + last.2 + 256 * 1024 {
-                let end = (last.1 + last.2).max(t.file_offset + t.size_bytes);
-                last.2 = end - last.1;
+            if last.tier == tier
+                && last.shard == t.shard_idx
+                && t.file_offset <= last.offset + last.length + 256 * 1024
+            {
+                let end = (last.offset + last.length).max(t.file_offset + t.size_bytes);
+                last.length = end - last.offset;
                 continue;
             }
         }
-        ranges.push((t.shard_idx, t.file_offset, t.size_bytes));
+        ranges.push(HotRange {
+            shard: t.shard_idx,
+            offset: t.file_offset,
+            length: t.size_bytes,
+            tier,
+        });
     }
 
-    let hot_mb: f64 = ranges.iter().map(|r| r.2 as f64).sum::<f64>() / (1024.0 * 1024.0);
+    let hot_mb: f64 = ranges
+        .iter()
+        .filter(|r| r.tier == 0)
+        .map(|r| r.length as f64)
+        .sum::<f64>()
+        / (1024.0 * 1024.0);
     let mut f = File::create(out_path)?;
     writeln!(f, "{{")?;
     writeln!(f, "  \"shards\": [")?;
     for (i, sh) in model.shards.iter().enumerate() {
-        let escaped = sh.path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        let mut escaped = String::with_capacity(sh.path.as_os_str().len() + 8);
+        for ch in sh.path.to_string_lossy().chars() {
+            match ch {
+                '\\' => escaped.push_str("\\\\"),
+                '"' => escaped.push_str("\\\""),
+                '\n' => escaped.push_str("\\n"),
+                '\r' => escaped.push_str("\\r"),
+                '\t' => escaped.push_str("\\t"),
+                c if (c as u32) < 0x20 => escaped.push_str(&format!("\\u{:04x}", c as u32)),
+                c => escaped.push(c),
+            }
+        }
         let comma = if i + 1 < model.shards.len() { "," } else { "" };
         writeln!(f, "    \"{}\"{}", escaped, comma)?;
     }
     writeln!(f, "  ],")?;
     writeln!(f, "  \"random_access\": {},", if model.is_moe || model.has_engram { "true" } else { "false" })?;
     writeln!(f, "  \"hot_ranges\": [")?;
-    for (i, (s, o, l)) in ranges.iter().enumerate() {
+    for (i, r) in ranges.iter().enumerate() {
         let comma = if i + 1 < ranges.len() { "," } else { "" };
-        writeln!(f, "    {{\"shard\": {}, \"offset\": {}, \"length\": {}}}{}", s, o, l, comma)?;
+        writeln!(
+            f,
+            "    {{\"shard\": {}, \"offset\": {}, \"length\": {}, \"tier\": {}}}{}",
+            r.shard, r.offset, r.length, r.tier, comma
+        )?;
     }
     writeln!(f, "  ],")?;
     writeln!(f, "  \"hot_total_mb\": {:.2}", hot_mb)?;
@@ -353,9 +415,9 @@ fn exec_sub_order(name: &str) -> u8 {
         2
     } else if name.contains("_shexp") || name.contains("shared_expert") {
         3
-    } else if name.contains("gate_exps") || name.contains("up_exps") || name.contains("gate_up_exps") {
-        4
     } else if name.contains("down_exps") {
+        4
+    } else if name.contains("gate_exps") || name.contains("up_exps") || name.contains("gate_up_exps") {
         5
     } else {
         6
@@ -590,4 +652,31 @@ pub fn repack_hot_first(src_path: &Path, dst_path: &Path, hot_gb: Option<f64>) -
 
 pub fn repack_hot_first_single(src_path: &Path, dst_path: &Path) -> io::Result<()> {
     repack_hot_first(src_path, dst_path, None).map(|_| ())
+}
+
+pub fn format_inspect_summary(model: &GgufModel) -> String {
+    let mut crit_b = 0u64;
+    let mut sh_b = 0u64;
+    let mut rt_b = 0u64;
+    let mut eng_b = 0u64;
+    for t in &model.tensors {
+        match t.role.as_str() {
+            "critical" => crit_b += t.size_bytes,
+            "shared_exp" => sh_b += t.size_bytes,
+            "routed_exp" => rt_b += t.size_bytes,
+            _ => eng_b += t.size_bytes,
+        }
+    }
+    let gb = 1024.0 * 1024.0 * 1024.0;
+    format!(
+        "shards={} tensors={} layers={} moe={} critical_gb={:.2} shared_gb={:.2} routed_gb={:.2} engram_gb={:.2}",
+        model.shards.len(),
+        model.tensors.len(),
+        model.block_count,
+        model.is_moe,
+        crit_b as f64 / gb,
+        sh_b as f64 / gb,
+        rt_b as f64 / gb,
+        eng_b as f64 / gb
+    )
 }

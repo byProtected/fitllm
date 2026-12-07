@@ -9,10 +9,12 @@ dist/
 /bin/
 /build/
 native/rust/target/
+native/rust/Cargo.lock
 *.exe
 *.dll
 *.so
 *.dylib
+*.o
 *.obj
 *.lib
 *.pdb

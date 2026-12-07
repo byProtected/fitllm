@@ -65,12 +65,37 @@ def _ft_to_int(ft: FILETIME) -> int:
 
 
 def _get_sys_times() -> Tuple[int, int, int]:
+    if os.name != "nt":
+        try:
+            line = Path("/proc/stat").read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+            nums = [int(x) for x in line.split()[1:]]
+            if len(nums) >= 4:
+                idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+                total = sum(nums)
+                return idle, total, 0
+        except Exception:
+            pass
+        return 0, 1, 0
     idle, kernel, user = FILETIME(), FILETIME(), FILETIME()
     ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user))
     return _ft_to_int(idle), _ft_to_int(kernel), _ft_to_int(user)
 
 
 def _get_ram_info() -> Tuple[float, float, float]:
+    if os.name != "nt":
+        try:
+            vals: Dict[str, int] = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    vals[k.strip()] = int(v.strip().split()[0])
+            tot = vals.get("MemTotal", 0) / (1024 * 1024)
+            avail = vals.get("MemAvailable", 0) / (1024 * 1024)
+            used = max(0.0, tot - avail)
+            pct = (used / tot * 100.0) if tot > 0 else 0.0
+            return used, tot, pct
+        except Exception:
+            return 0.0, 0.0, 0.0
     st = MEMORYSTATUSEX()
     st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
     ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
@@ -81,6 +106,23 @@ def _get_ram_info() -> Tuple[float, float, float]:
 
 
 def _get_proc_stats(pid: int) -> Optional[Tuple[int, float, int, int]]:
+    if os.name != "nt":
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+            fields = stat[stat.rfind(")") + 2 :].split()
+            cpu_ticks = int(fields[11]) + int(fields[12])
+            ram_gb = (int(fields[21]) * 4096) / (1024 ** 3)
+            r_b, w_b = 0, 0
+            io_p = Path(f"/proc/{pid}/io")
+            if io_p.exists():
+                for line in io_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("read_bytes:"):
+                        r_b = int(line.split(":", 1)[1].strip())
+                    elif line.startswith("write_bytes:"):
+                        w_b = int(line.split(":", 1)[1].strip())
+            return cpu_ticks, ram_gb, r_b, w_b
+        except Exception:
+            return None
     k32 = ctypes.windll.kernel32
     psapi = ctypes.windll.psapi
     h = k32.OpenProcess(0x0400 | 0x0010, False, pid)
@@ -111,6 +153,8 @@ def _get_proc_stats(pid: int) -> Optional[Tuple[int, float, int, int]]:
 
 
 def _poll_disk_and_gpu_ps() -> Tuple[float, float, float, float]:
+    if os.name != "nt":
+        return 0.0, 0.0, 0.0, 0.0
     script = (
         "$d = Get-Counter '\\PhysicalDisk(_Total)\\Disk Read Bytes/sec','\\PhysicalDisk(_Total)\\Disk Write Bytes/sec','\\PhysicalDisk(_Total)\\% Disk Time' -ErrorAction SilentlyContinue; "
         "$g = (Get-Counter '\\GPU Engine(*)\\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples | Measure-Object -Property CookedValue -Sum; "
@@ -216,7 +260,8 @@ def run_monitor(pids: List[int], model_name: str, port: int = 8080, interval_s: 
                 mod_ram_gb += p_ram_gb
                 if p in prev_proc_cpu:
                     d_cpu = max(0, cpu_t - prev_proc_cpu[p])
-                    mod_cpu_pct += (d_cpu / (dt * 1e7 * n_cores)) * 100.0
+                    ticks_per_sec = 1e7 if os.name == "nt" else 100.0
+                    mod_cpu_pct += (d_cpu / (dt * ticks_per_sec * n_cores)) * 100.0
                 if p in prev_proc_io:
                     pr, pw = prev_proc_io[p]
                     mod_io_r_mbs += max(0, r_b - pr) / (dt * 1024 * 1024)

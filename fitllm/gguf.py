@@ -56,11 +56,15 @@ TARGET_BYTES_PER_ELEM: Dict[str, float] = {
     "iq4_nl": 0.5625,
     "q3_k": 0.4297,
     "iq3_s": 0.4297,
+    "iq3_ks": 0.415,
     "iq3_xs": 0.406,
     "iq3_xxs": 0.3828,
     "iq2_s": 0.3203,
+    "iq2_ks": 0.305,
     "iq2_xs": 0.2891,
+    "iq2_kt": 0.265,
     "iq2_xxs": 0.2578,
+    "iq1_kt": 0.215,
     "iq1_m": 0.2188,
     "iq1_s": 0.1953,
 }
@@ -111,6 +115,10 @@ class GgufSummary:
     routed_exp_bytes: int
     engram_bytes: int
     dominant_type: str
+    head_count: int = 0
+    key_length: int = 0
+    value_length: int = 0
+    kv_lora_rank: int = 0
     tensors: List[GgufTensorInfo] = field(default_factory=list)
 
     @property
@@ -264,7 +272,11 @@ def inspect_gguf(path: str | Path) -> GgufSummary:
 
     ctx_len = int(meta.get(f"{arch}.context_length", 8192) or 8192)
     emb_len = int(meta.get(f"{arch}.embedding_length", 4096) or 4096)
+    head_count = int(meta.get(f"{arch}.attention.head_count", 0) or 0)
     kv_heads = int(meta.get(f"{arch}.attention.head_count_kv", 8) or 8)
+    key_len = int(meta.get(f"{arch}.attention.key_length", 0) or 0)
+    val_len = int(meta.get(f"{arch}.attention.value_length", 0) or 0)
+    kv_lora_rank = int(meta.get(f"{arch}.attention.kv_lora_rank", 0) or 0)
     exp_count = int(meta.get(f"{arch}.expert_count", 0) or 0)
     exp_used = int(meta.get(f"{arch}.expert_used_count", 0) or 0)
 
@@ -292,6 +304,10 @@ def inspect_gguf(path: str | Path) -> GgufSummary:
         routed_exp_bytes=rt_b,
         engram_bytes=eng_b,
         dominant_type=dominant,
+        head_count=head_count,
+        key_length=key_len,
+        value_length=val_len,
+        kv_lora_rank=kv_lora_rank,
         tensors=tensors,
     )
 
@@ -307,69 +323,120 @@ class QuantPlan:
     note: str
 
 
-def build_quant_plan(summary: GgufSummary, target_budget_gb: float) -> QuantPlan:
-    """Keep attention/router/shared weights in higher precision while compressing routed experts."""
+def _crit_bpe(name: str, role: str, emb_q: str, crit_q: str = "q5_k") -> float:
+    if role == "shared_exp":
+        return TARGET_BYTES_PER_ELEM["q6_k" if ("down" in name or crit_q == "q6_k") else crit_q]
+    if "embd" in name or "output" in name:
+        return TARGET_BYTES_PER_ELEM[emb_q]
+    if "gate_inp" in name:
+        return TARGET_BYTES_PER_ELEM["q8_0"]
+    if any(k in name for k in ("attn_v", "attn_output", "attn_k_b", "attn_kv_b")):
+        return TARGET_BYTES_PER_ELEM["q8_0" if crit_q == "q6_k" else "q6_k"]
+    return TARGET_BYTES_PER_ELEM[crit_q]
+
+
+def build_quant_plan(
+    summary: GgufSummary,
+    target_budget_gb: float,
+    for_ik_llama: bool = False,
+    allow_extreme_quant: bool = False,
+) -> QuantPlan:
+    """Keep attention/router/shared/down projections accurate while fitting budget without intelligence collapse."""
     high_prec_sources = {"F32", "F16", "BF16", "Q8_0"}
     can_clean = summary.dominant_type in high_prec_sources
 
-    gb_at_iq3 = sum(
-        t.n_elements * TARGET_BYTES_PER_ELEM["iq3_xs" if t.role == "routed_exp" else "q5_k"]
-        for t in summary.tensors
-    ) / (1024 ** 3)
-    gb_at_iq2 = sum(
-        t.n_elements * TARGET_BYTES_PER_ELEM["iq2_xxs" if t.role == "routed_exp" else "q5_k"]
-        for t in summary.tensors
-    ) / (1024 ** 3)
-
-    if target_budget_gb <= 0 or gb_at_iq3 <= target_budget_gb:
-        routed_hot, routed_mid, routed_cold = "iq3_xs", "iq3_xs", "iq2_s"
-        base_quant = "IQ3_XS"
-    elif gb_at_iq2 <= target_budget_gb:
-        routed_hot, routed_mid, routed_cold = "iq3_xs", "iq2_xs", "iq2_xxs"
-        base_quant = "IQ2_XS"
-    else:
-        routed_hot, routed_mid, routed_cold = "iq2_xs", "iq2_xxs", "iq1_s"
-        base_quant = "IQ2_XXS"
-
-    rules: List[str] = [
-        "token_embd=q6_k",
-        "output=q6_k",
-        r"attn_.*=q5_k",
-        r"ffn_gate_inp=q8_0",
-        r"ffn_.*_shexp=q5_k",
-    ]
-
-    pred_crit = 0.0
-    pred_routed = 0.0
     n_layers = max(1, summary.block_count)
-
-    # First 20% and last 15% of layers carry higher routing sensitivity.
     hot_layers = set(range(0, max(1, int(n_layers * 0.20)))) | set(range(max(0, int(n_layers * 0.85)), n_layers))
     mid_layers = set(range(max(1, int(n_layers * 0.20)), max(1, int(n_layers * 0.60))))
 
+    if for_ik_llama:
+        # (base, emb_q, crit_q, hot_down, hot_up, mid_down, mid_up, cold_down, cold_up)
+        tiers = [
+            ("Q6_K", "q8_0", "q6_k", "q6_k", "q5_k", "q5_k", "q5_k", "q5_k", "q4_k"),
+            ("Q5_K", "q8_0", "q6_k", "q5_k", "q5_k", "q5_k", "q4_k", "q4_k", "q4_k"),
+            ("Q4_K", "q6_k", "q5_k", "q5_k", "q4_k", "q4_k", "iq4_xs", "iq4_xs", "iq3_ks"),
+            ("IQ3_KS", "q6_k", "q5_k", "iq4_xs", "iq3_ks", "iq3_ks", "iq3_ks", "iq3_ks", "iq2_ks"),
+            ("IQ2_KS", "q6_k", "q5_k", "iq3_ks", "iq2_ks", "iq2_ks", "iq2_kt", "iq2_kt", "iq2_kt"),
+        ]
+        if allow_extreme_quant:
+            tiers.append(("IQ2_KT", "q6_k", "q5_k", "iq2_ks", "iq2_kt", "iq2_kt", "iq1_kt", "iq1_kt", "iq1_kt"))
+    else:
+        tiers = [
+            ("Q6_K", "q8_0", "q6_k", "q6_k", "q5_k", "q5_k", "q5_k", "q5_k", "q4_k"),
+            ("Q5_K", "q8_0", "q6_k", "q5_k", "q5_k", "q5_k", "q4_k", "q4_k", "q4_k"),
+            ("Q4_K", "q6_k", "q5_k", "q5_k", "q4_k", "q4_k", "q4_k", "iq4_xs", "iq4_xs"),
+            ("IQ4_XS", "q6_k", "q5_k", "iq4_xs", "iq4_xs", "iq4_xs", "q3_k", "iq3_s", "iq3_xs"),
+            ("IQ3_XS", "q6_k", "q5_k", "iq3_s", "iq3_xs", "iq3_xs", "iq2_s", "iq2_s", "iq2_xs"),
+            ("IQ2_S", "q6_k", "q5_k", "iq3_xs", "iq2_s", "iq2_s", "iq2_xs", "iq2_xs", "iq2_xxs"),
+        ]
+        if allow_extreme_quant:
+            tiers.extend([
+                ("IQ2_XS", "q6_k", "q5_k", "iq3_xs", "iq2_xs", "iq2_xs", "iq2_xxs", "iq2_xxs", "iq1_m"),
+                ("IQ2_XXS", "q6_k", "q5_k", "iq2_xs", "iq2_xxs", "iq2_xxs", "iq1_m", "iq1_m", "iq1_s"),
+            ])
+
+    def _eval_tier(t_cfg: tuple[str, ...]) -> tuple[float, float]:
+        _, emb_q, crit_q, h_d, h_u, m_d, m_u, c_d, c_u = t_cfg
+        c_b = 0.0
+        r_b = 0.0
+        for t in summary.tensors:
+            if t.role in ("critical", "shared_exp"):
+                c_b += t.n_elements * _crit_bpe(t.name, t.role, emb_q, crit_q)
+            elif t.role == "engram_table":
+                r_b += t.n_elements * TARGET_BYTES_PER_ELEM["iq3_xs" if not allow_extreme_quant else "iq2_xxs"]
+            else:
+                l = t.layer_idx or 0
+                is_down = "down" in t.name
+                if l in hot_layers:
+                    q = h_d if is_down else h_u
+                elif l in mid_layers:
+                    q = m_d if is_down else m_u
+                else:
+                    q = c_d if is_down else c_u
+                r_b += t.n_elements * TARGET_BYTES_PER_ELEM[q]
+        return c_b, r_b
+
+    chosen = tiers[2]
+    crit_b = 0.0
+    routed_b = 0.0
+    if target_budget_gb <= 0:
+        chosen = tiers[2]
+        crit_b, routed_b = _eval_tier(chosen)
+    else:
+        for cfg in tiers:
+            cb, rb = _eval_tier(cfg)
+            chosen = cfg
+            crit_b, routed_b = cb, rb
+            if (cb + rb) / (1024 ** 3) <= target_budget_gb:
+                break
+
+    base_quant, emb_q, crit_q, h_d, h_u, m_d, m_u, c_d, c_u = chosen
+    high_attn_q = "q8_0" if crit_q == "q6_k" else "q6_k"
+    rules: List[str] = [
+        f"token_embd={emb_q}",
+        f"output={emb_q}",
+        f"attn_v={high_attn_q}",
+        f"attn_output={high_attn_q}",
+        f"attn_k_b={high_attn_q}",
+        f"attn_kv_b={high_attn_q}",
+        f"attn_.*={crit_q}",
+        r"ffn_gate_inp=q8_0",
+        r"ffn_down_shexp=q6_k",
+        f"ffn_.*_shexp={crit_q}",
+    ]
+
     for l in range(n_layers):
         if l in hot_layers:
-            rules.append(f"blk\\.{l}\\.ffn_.*_exps={routed_hot}")
+            dq, uq = h_d, h_u
         elif l in mid_layers:
-            rules.append(f"blk\\.{l}\\.ffn_.*_exps={routed_mid}")
+            dq, uq = m_d, m_u
         else:
-            rules.append(f"blk\\.{l}\\.ffn_.*_exps={routed_cold}")
+            dq, uq = c_d, c_u
+        rules.append(f"blk\\.{l}\\.ffn_down_exps={dq}")
+        rules.append(f"blk\\.{l}\\.ffn_.*_exps={uq}")
 
-    for t in summary.tensors:
-        if t.role == "critical":
-            bpe = TARGET_BYTES_PER_ELEM["q6_k" if ("embd" in t.name or "output" in t.name) else "q5_k"]
-            pred_crit += t.n_elements * bpe
-        elif t.role == "shared_exp":
-            pred_crit += t.n_elements * TARGET_BYTES_PER_ELEM["q5_k"]
-        elif t.role == "engram_table":
-            pred_routed += t.n_elements * TARGET_BYTES_PER_ELEM["iq2_xxs"]
-        else:
-            l = t.layer_idx or 0
-            q = routed_hot if l in hot_layers else (routed_mid if l in mid_layers else routed_cold)
-            pred_routed += t.n_elements * TARGET_BYTES_PER_ELEM[q]
-
-    crit_gb = round(pred_crit / (1024 ** 3), 2)
-    routed_gb = round(pred_routed / (1024 ** 3), 2)
+    crit_gb = round(crit_b / (1024 ** 3), 2)
+    routed_gb = round(routed_b / (1024 ** 3), 2)
     note = (
         "clean requantization from high-precision GGUF"
         if can_clean
@@ -387,29 +454,41 @@ def build_quant_plan(summary: GgufSummary, target_budget_gb: float) -> QuantPlan
 
 
 def export_nvme_index(summary: GgufSummary, out_path: str | Path) -> Path:
-    """Write byte-range index (.fitidx.json) covering critical and shared tensors."""
-    hot_items = sorted(
-        [t for t in summary.tensors if t.role in ("critical", "shared_exp") and t.size_bytes > 0],
-        key=lambda t: (t.shard_idx, t.file_offset),
-    )
+    """Write tiered byte-range index (.fitidx.json) covering hot and edge tensors."""
+    n_layers = max(1, summary.block_count)
+    edge_lo = int(n_layers * 0.20)
+    edge_hi = int(n_layers * 0.85)
+
+    tagged: List[tuple[int, GgufTensorInfo]] = []
+    for t in summary.tensors:
+        if t.size_bytes <= 0:
+            continue
+        if t.role in ("critical", "shared_exp"):
+            tagged.append((0, t))
+        elif t.role == "routed_exp":
+            l = t.layer_idx or 0
+            if l < edge_lo or l >= edge_hi:
+                tagged.append((1, t))
+    tagged.sort(key=lambda item: (item[0], item[1].shard_idx, item[1].file_offset))
 
     hot_ranges: List[dict] = []
-    for t in hot_items:
+    for tier, t in tagged:
         if (
             hot_ranges
+            and hot_ranges[-1]["tier"] == tier
             and hot_ranges[-1]["shard"] == t.shard_idx
             and t.file_offset <= hot_ranges[-1]["offset"] + hot_ranges[-1]["length"] + (256 * 1024)
         ):
             end = max(hot_ranges[-1]["offset"] + hot_ranges[-1]["length"], t.file_offset + t.size_bytes)
             hot_ranges[-1]["length"] = end - hot_ranges[-1]["offset"]
         else:
-            hot_ranges.append({"shard": t.shard_idx, "offset": t.file_offset, "length": t.size_bytes})
+            hot_ranges.append({"shard": t.shard_idx, "offset": t.file_offset, "length": t.size_bytes, "tier": tier})
 
     payload = {
         "shards": summary.files,
         "random_access": summary.is_moe or summary.engram_bytes > 0,
         "hot_ranges": hot_ranges,
-        "hot_total_mb": round(sum(r["length"] for r in hot_ranges) / (1024 * 1024), 2),
+        "hot_total_mb": round(sum(r["length"] for r in hot_ranges if r["tier"] == 0) / (1024 * 1024), 2),
     }
     p = Path(out_path)
     p.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
